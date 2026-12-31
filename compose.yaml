@@ -1,0 +1,50 @@
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: ledger
+      POSTGRES_PASSWORD: ledger # local development only
+      POSTGRES_DB: ledger
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -h 127.0.0.1 -U ledger -d ledger']
+      interval: 1s
+      timeout: 3s
+      retries: 30
+
+  # Runs once and exits. The API starts only if it succeeds.
+  migrate:
+    build: { context: ., target: runtime }
+    command: ['node', 'dist/database/migrate.js']
+    environment:
+      DATABASE_URL: postgres://ledger:ledger@db:5432/ledger
+    depends_on:
+      db: { condition: service_healthy }
+
+  api:
+    build: { context: ., target: runtime }
+    init: true
+    environment:
+      DATABASE_URL: postgres://ledger:ledger@db:5432/ledger
+    ports:
+      - '127.0.0.1:${PORT:-3000}:3000'
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+    healthcheck:
+      test: ['CMD', 'wget', '-qO-', 'http://127.0.0.1:3000/health']
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+  # docker compose run --rm test
+  test:
+    profiles: [test]
+    build: { context: ., target: test }
+    environment:
+      TEST_DATABASE_URL: postgres://ledger:ledger@db:5432/ledger_test
+    depends_on:
+      db: { condition: service_healthy }
+
+volumes:
+  db-data:

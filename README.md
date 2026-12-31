@@ -1,0 +1,124 @@
+# Ledger service
+
+A small double-entry ledger built with NestJS, TypeORM and PostgreSQL. It moves money between accounts and stays correct when requests arrive twice, arrive together, or fail halfway.
+
+It is a sample written in December 2026 to show the design, not a production system, and is kept small enough to read in one sitting. The parts worth reading are [`ledger.service.ts`](src/ledger/ledger.service.ts), the [database schema](src/database/migrations/1798703220000-initial-schema.ts) and the [concurrency tests](test/concurrency.test.ts).
+
+## Run it
+
+You need Docker and nothing else.
+
+```bash
+docker compose up --build
+```
+
+This starts PostgreSQL, applies the migrations and then starts the API on <http://localhost:3000>. Interactive API docs are at <http://localhost:3000/docs>. If port 3000 is taken, use `PORT=3001 docker compose up --build`.
+
+Run the tests:
+
+```bash
+docker compose run --build --rm test
+```
+
+They send real HTTP requests to the real application, backed by a real PostgreSQL database. Nothing is mocked.
+
+## Try it
+
+These commands use [`jq`](https://jqlang.org) to pick out the ids.
+
+```bash
+API=http://localhost:3000
+JSON='Content-Type: application/json'
+
+# Money has to come from somewhere: a system account stands for the outside world.
+BANK=$(curl -s $API/accounts -H "$JSON" -d '{"name":"Cash in","type":"system","currency":"USD"}' | jq -r .id)
+ALICE=$(curl -s $API/accounts -H "$JSON" -d '{"name":"Alice","type":"customer","currency":"USD"}' | jq -r .id)
+
+# Pay in 100.00 USD. Run this line twice: the second call returns the same transfer and moves nothing.
+curl -si $API/transfers -H "$JSON" -H "Idempotency-Key: pay-in-$ALICE" \
+  -d "{\"fromAccountId\":\"$BANK\",\"toAccountId\":\"$ALICE\",\"amount\":\"10000\",\"currency\":\"USD\"}"
+
+curl -s $API/accounts/$ALICE | jq
+curl -s $API/reconciliation | jq
+```
+
+| Endpoint | What it does |
+| --- | --- |
+| `POST /accounts` | Open an account |
+| `GET /accounts/:id` | Account and current balance |
+| `GET /accounts/:id/entries` | Statement, newest first |
+| `POST /transfers` | Move money (needs `Idempotency-Key`) |
+| `GET /transfers/:id` | One transaction with its postings |
+| `POST /transfers/:id/reversal` | Undo a transfer with an opposite one (needs `Idempotency-Key`) |
+| `GET /events` | Append-only event record, oldest first |
+| `GET /reconciliation` | Rebuild every balance from the postings and compare |
+
+## How a transfer works
+
+Everything below happens in one database transaction.
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant A as API
+    participant D as PostgreSQL
+    C->>A: POST /transfers + Idempotency-Key
+    A->>D: BEGIN
+    A->>D: Claim the key (INSERT ... ON CONFLICT DO NOTHING)
+    alt key already used
+        A->>D: Read the original transaction
+    else key is new
+        A->>D: Lock both accounts, in id order (FOR UPDATE)
+        A->>A: Check currency and funds
+        A->>D: Insert transaction, 2 postings, event; update 2 balances
+    end
+    A->>D: COMMIT (database checks postings add up to zero)
+    A->>C: 201 + transaction
+```
+
+## Design decisions
+
+**Every movement is recorded twice.** A transfer writes one negative and one positive posting that add up to zero, so money is never created or lost, only moved. PostgreSQL checks this itself with a trigger that runs at commit.
+
+**Balances are stored, and can be rebuilt.** Adding up all postings on every read gets slower as history grows, so each account keeps a running balance, updated in the same transaction as the postings. The cost is a second copy of the truth, which is why `GET /reconciliation` exists: it recalculates every balance from the postings and lists any that differ.
+
+**Accounts are locked before the balance is read.** Without a lock, two transfers can both read 100, both spend it, and both succeed. I chose row locks (`SELECT ... FOR UPDATE`) over the alternatives:
+
+- *Optimistic locking* works well when conflicts are rare. Busy accounts are the normal case in a ledger, and there it turns into repeated retries.
+- *`SERIALIZABLE` isolation* is also correct, but every caller must handle serialization failures and retry.
+
+**Locks are always taken in id order.** If A→B locks A first while B→A locks B first, each waits for the other forever. With one fixed order, one of them simply goes second.
+
+**The idempotency key commits together with the transfer.** The key is a primary key, inserted first in the same transaction. If the same request arrives twice at once, the second insert waits for the first to finish, then returns its result. If the first one fails, its key disappears with it and the client can retry. There is no "in progress" status to clean up after a crash. Reusing a key for a different request is refused.
+
+**History is never edited.** Triggers reject `UPDATE`, `DELETE` and `TRUNCATE` on transactions, postings and events. A mistake is corrected with a reversal, so both the mistake and the correction stay visible. A unique constraint allows one reversal per transfer.
+
+**Events are written with the change they describe.** Same transaction, so there is never an event without a transfer or a transfer without an event.
+
+**Amounts are whole minor units.** `bigint` in PostgreSQL, `BigInt` in TypeScript and strings in JSON. No floating point anywhere, and no silent rounding above 2^53.
+
+**Migrations are plain SQL.** TypeORM handles the everyday queries. The constraints and triggers that protect the money are easier to review as plain SQL, and they still hold if the application has a bug. Migrations run as a separate step before the API starts, so several API instances never race to migrate.
+
+## When things go wrong
+
+| Situation | Response |
+| --- | --- |
+| Not enough money | `422 INSUFFICIENT_FUNDS`, nothing written |
+| Same key, same request | `201` with the original body and `Idempotency-Replayed: true` |
+| Same key, different request | `422 IDEMPOTENCY_KEY_REUSED` |
+| Transfer already reversed | `409 ALREADY_REVERSED` |
+| Account locked for over 5 seconds | `503 LEDGER_BUSY` with `Retry-After`; safe to retry with the same key |
+| Connection lost before the response | Retry with the same key to learn the outcome |
+
+## What is left out
+
+- **Authentication and authorization.** Anyone who can reach the API can move money. With real users, idempotency keys should also be scoped per client.
+- **Busy accounts.** Transfers touching the same account run one at a time. An account in most transfers, such as a fee account, would become the bottleneck. The usual answer is to split it into several sub-accounts.
+- **Publishing events.** `GET /events` is a record to read, not a queue. Sequence numbers are handed out before commit, so a reader polling at full speed could see 12 before 11 appears. A real publisher must allow for that.
+- **A restricted database user.** The API connects as the table owner, who could disable the triggers. In production it should use a role that can only `SELECT` and `INSERT` on the history tables.
+- **Key expiry.** Idempotency keys are kept forever. A scheduled job could delete old ones.
+- **Currency exchange.** Both accounts must hold the same currency.
+
+## License
+
+[MIT](LICENSE)
