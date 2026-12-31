@@ -4,9 +4,10 @@ import { DataSource, type EntityManager } from 'typeorm';
 import { Account } from '../accounts/account.entity.js';
 import { LedgerError } from '../common/errors.js';
 import { LedgerEvent } from '../events/ledger-event.entity.js';
-import { claimIdempotencyKey, hashRequest } from './idempotency.js';
+import { assertSameRequest, claimIdempotencyKey, hashRequest } from './idempotency.js';
 import { LedgerTransaction } from './ledger-transaction.entity.js';
 import { Posting } from './posting.entity.js';
+import { ReplayCache } from './replay-cache.js';
 
 export interface TransferInput {
   fromAccountId: string;
@@ -35,7 +36,10 @@ type NewTransaction = Omit<LedgerTransaction, 'createdAt'> & { legs: Leg[] };
 
 @Injectable()
 export class LedgerService {
-  constructor(private readonly dataSource: DataSource) {}
+  constructor(
+    private readonly dataSource: DataSource,
+    private readonly replays: ReplayCache,
+  ) {}
 
   async transfer(input: TransferInput, idempotencyKey: string): Promise<LedgerResult> {
     const { fromAccountId, toAccountId, amount, currency, description } = input;
@@ -102,13 +106,22 @@ export class LedgerService {
     return this.load(this.dataSource.manager, transactionId);
   }
 
-  /** Runs `work` at most once per key. The key and the work commit together, or not at all. */
-  private once(
+  /**
+   * Runs `work` at most once per key. Redis answers most repeats. When it cannot, PostgreSQL decides:
+   * there the key and the work commit together, or not at all.
+   */
+  private async once(
     key: string,
     requestHash: string,
     work: (manager: EntityManager, transactionId: string) => Promise<void>,
   ): Promise<LedgerResult> {
-    return this.dataSource.transaction(async (manager) => {
+    const cached = await this.replays.find(key);
+    if (cached) {
+      assertSameRequest(cached.requestHash, requestHash);
+      return { ...cached.result, replayed: true };
+    }
+
+    const { replayed, ...result } = await this.dataSource.transaction(async (manager) => {
       const transactionId = randomUUID();
       const { replayOf } = await claimIdempotencyKey(manager, { key, requestHash, transactionId });
       if (replayOf) return { ...(await this.load(manager, replayOf)), replayed: true };
@@ -116,6 +129,8 @@ export class LedgerService {
       await work(manager, transactionId);
       return { ...(await this.load(manager, transactionId)), replayed: false };
     });
+    await this.replays.save(key, { requestHash, result });
+    return { ...result, replayed };
   }
 
   /**

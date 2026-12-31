@@ -10,6 +10,15 @@ export function hashRequest(operation: string, fields: ReadonlyArray<string | nu
     .digest('hex');
 }
 
+export function assertSameRequest(originalHash: string, requestHash: string): void {
+  if (originalHash !== requestHash) {
+    throw new LedgerError(
+      'IDEMPOTENCY_KEY_REUSED',
+      'This Idempotency-Key was already used for a different request',
+    );
+  }
+}
+
 /**
  * Claims the key for `transactionId`, or returns the id of the transaction that already owns it.
  *
@@ -32,11 +41,6 @@ export async function claimIdempotencyKey(
   if ((inserted.raw as unknown[]).length === 1) return { replayOf: null };
 
   const existing = await manager.findOneByOrFail(IdempotencyKey, { key: claim.key });
-  if (existing.requestHash !== claim.requestHash) {
-    throw new LedgerError(
-      'IDEMPOTENCY_KEY_REUSED',
-      'This Idempotency-Key was already used for a different request',
-    );
-  }
+  assertSameRequest(existing.requestHash, claim.requestHash);
   return { replayOf: existing.transactionId };
 }

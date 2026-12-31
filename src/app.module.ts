@@ -7,6 +7,7 @@ import { dataSourceOptions } from './database/data-source-options.js';
 import { EventsController } from './events/events.controller.js';
 import { HealthController } from './health.controller.js';
 import { LedgerService } from './ledger/ledger.service.js';
+import { ReplayCache } from './ledger/replay-cache.js';
 import { TransfersController } from './ledger/transfers.controller.js';
 import { ReconciliationController } from './reconciliation/reconciliation.controller.js';
 
@@ -23,7 +24,11 @@ export class AppModule {
         ReconciliationController,
         HealthController,
       ],
-      providers: [AccountsService, LedgerService],
+      providers: [
+        AccountsService,
+        LedgerService,
+        { provide: ReplayCache, useFactory: () => new ReplayCache(config.redisUrl) },
+      ],
     };
   }
 }

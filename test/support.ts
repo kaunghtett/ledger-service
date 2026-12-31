@@ -12,7 +12,9 @@ import type { TransactionResponse } from '../src/ledger/transfers.dto.js';
 export function testConfig(overrides: Partial<Config> = {}): Config {
   const databaseUrl = process.env.TEST_DATABASE_URL;
   if (!databaseUrl) throw new Error('TEST_DATABASE_URL is required');
-  return { ...loadConfig({ DATABASE_URL: databaseUrl }), ...overrides };
+  const redisUrl = process.env.TEST_REDIS_URL;
+  if (!redisUrl) throw new Error('TEST_REDIS_URL is required');
+  return { ...loadConfig({ DATABASE_URL: databaseUrl, REDIS_URL: redisUrl }), ...overrides };
 }
 
 export interface ApiResult<T> {
