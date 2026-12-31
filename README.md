@@ -4,6 +4,24 @@ A small double-entry ledger built with NestJS, TypeORM and PostgreSQL. It moves 
 
 It is a sample written in December 2026 to show the design, not a production system, and is kept small enough to read in one sitting. The parts worth reading are [`ledger.service.ts`](src/ledger/ledger.service.ts), the [database schema](src/database/migrations/1798703220000-initial-schema.ts) and the [concurrency tests](test/concurrency.test.ts).
 
+## What one payment does
+
+```mermaid
+flowchart TB
+    R["Alice pays Bob $25"] --> K
+    subgraph T["One database transaction: all of it happens, or none of it"]
+        K["Save the Idempotency-Key<br/>so a retry is not paid twice"] --> L["Lock both accounts<br/>so nobody spends the same money"]
+        L --> A["Alice −$25"]
+        L --> B["Bob +$25"]
+        A --> S["The two lines add up to zero<br/>Balances and event record updated"]
+        B --> S
+    end
+```
+
+![Terminal recording of demo.sh: a payment, a retry that is not paid twice, 50 payments at once, and a reversal](docs/demo.gif)
+
+This is [`demo.sh`](demo.sh) running against the service. You can run it yourself once the service is up.
+
 ## Run it
 
 You need Docker and nothing else.
@@ -24,7 +42,7 @@ They send real HTTP requests to the real application, backed by a real PostgreSQ
 
 ## Try it
 
-These commands use [`jq`](https://jqlang.org) to pick out the ids.
+For a guided tour, run `./demo.sh`. To send requests yourself, start here. Both need [`jq`](https://jqlang.org).
 
 ```bash
 API=http://localhost:3000
@@ -70,7 +88,7 @@ sequenceDiagram
     else key is new
         A->>D: Lock both accounts, in id order (FOR UPDATE)
         A->>A: Check currency and funds
-        A->>D: Insert transaction, 2 postings, event; update 2 balances
+        A->>D: Insert transaction, 2 postings and event, update 2 balances
     end
     A->>D: COMMIT (database checks postings add up to zero)
     A->>C: 201 + transaction
