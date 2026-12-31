@@ -11,4 +11,8 @@ export default defineConfig(
     languageOptions: { parserOptions: { projectService: true } },
     rules: { '@typescript-eslint/no-floating-promises': 'error' },
   },
+  {
+    files: ['examples/**/*.js'],
+    languageOptions: { globals: { Buffer: 'readonly', console: 'readonly' } },
+  },
 );

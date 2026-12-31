@@ -6,7 +6,9 @@ export type ErrorCode =
   | 'INSUFFICIENT_FUNDS'
   | 'ALREADY_REVERSED'
   | 'NOT_REVERSIBLE'
-  | 'IDEMPOTENCY_KEY_REUSED';
+  | 'IDEMPOTENCY_KEY_REUSED'
+  | 'DELIVERY_NOT_FOUND'
+  | 'DELIVERY_PENDING';
 
 /** A business rule said no. Knows nothing about HTTP; the exception filter picks the status. */
 export class LedgerError extends Error {

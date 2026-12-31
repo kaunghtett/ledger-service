@@ -10,6 +10,8 @@ import { LedgerService } from './ledger/ledger.service.js';
 import { ReplayCache } from './ledger/replay-cache.js';
 import { TransfersController } from './ledger/transfers.controller.js';
 import { ReconciliationController } from './reconciliation/reconciliation.controller.js';
+import { WebhooksController } from './webhooks/webhooks.controller.js';
+import { WebhooksService } from './webhooks/webhooks.service.js';
 
 @Module({})
 export class AppModule {
@@ -21,12 +23,14 @@ export class AppModule {
         AccountsController,
         TransfersController,
         EventsController,
+        WebhooksController,
         ReconciliationController,
         HealthController,
       ],
       providers: [
         AccountsService,
         LedgerService,
+        WebhooksService,
         { provide: ReplayCache, useFactory: () => new ReplayCache(config.redisUrl) },
       ],
     };

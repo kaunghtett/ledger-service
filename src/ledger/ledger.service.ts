@@ -4,6 +4,7 @@ import { DataSource, type EntityManager } from 'typeorm';
 import { Account } from '../accounts/account.entity.js';
 import { LedgerError } from '../common/errors.js';
 import { LedgerEvent } from '../events/ledger-event.entity.js';
+import { queueWebhook } from '../webhooks/queue-webhook.js';
 import { assertSameRequest, claimIdempotencyKey, hashRequest } from './idempotency.js';
 import { LedgerTransaction } from './ledger-transaction.entity.js';
 import { Posting } from './posting.entity.js';
@@ -152,7 +153,7 @@ export class LedgerService {
     return byId;
   }
 
-  /** Writes the transaction, its postings, the new balances and the event. Accounts must be locked. */
+  /** Writes the transaction, its postings, the new balances, the event and the webhook. Accounts must be locked. */
   private async post(
     manager: EntityManager,
     accounts: Map<string, Account>,
@@ -198,6 +199,7 @@ export class LedgerService {
         })),
       },
     });
+    await queueWebhook(manager, transaction, postings);
   }
 
   private async load(manager: EntityManager, id: string): Promise<TransactionWithPostings> {

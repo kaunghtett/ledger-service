@@ -56,6 +56,10 @@ export class TestApi {
     return (await call.send(body));
   }
 
+  async put<T>(path: string, body: object): Promise<ApiResult<T>> {
+    return await request(this.app.getHttpServer() as Server).put(path).send(body);
+  }
+
   async openAccount(type: 'customer' | 'system' = 'customer', currency = 'USD'): Promise<string> {
     const { body } = await this.post<AccountResponse>('/accounts', { name: 'Test', type, currency });
     return body.id;

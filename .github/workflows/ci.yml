@@ -35,3 +35,4 @@ jobs:
       - run: docker compose up --build --detach --wait
       - run: curl --fail --silent http://localhost:3000/health
       - run: ./demo.sh
+      - run: ./demo-webhooks.sh

@@ -1,8 +1,8 @@
 # Ledger service
 
-A small double-entry ledger built with NestJS, TypeORM, PostgreSQL and Redis. It moves money between accounts and stays correct when requests arrive twice, arrive together, or fail halfway.
+A small double-entry ledger built with NestJS, TypeORM, PostgreSQL and Redis. It moves money between accounts and stays correct when requests arrive twice, arrive together, or fail halfway. Merchants are told about their payments by signed webhooks.
 
-It is a sample written in December 2026 to show the design, not a production system, and is kept small enough to read in one sitting. The parts worth reading are [`ledger.service.ts`](src/ledger/ledger.service.ts), the [database schema](src/database/migrations/1798703220000-initial-schema.ts) and the [concurrency tests](test/concurrency.test.ts).
+It is a sample written in December 2026 to show the design, not a production system, and is kept small enough to read in one sitting. The parts worth reading are [`ledger.service.ts`](src/ledger/ledger.service.ts), the [database schema](src/database/migrations/1798703220000-initial-schema.ts), the [webhook worker](src/webhooks/webhook-worker.ts) and the [concurrency tests](test/concurrency.test.ts).
 
 ## What one payment does
 
@@ -30,7 +30,7 @@ You need Docker and nothing else.
 docker compose up --build
 ```
 
-This starts PostgreSQL and Redis, applies the migrations and then starts the API on <http://localhost:3000>. Interactive API docs are at <http://localhost:3000/docs>. If port 3000 is taken, use `PORT=3001 docker compose up --build`.
+This starts PostgreSQL and Redis, applies the migrations and then starts the webhook worker and the API on <http://localhost:3000>. Interactive API docs are at <http://localhost:3000/docs>. If port 3000 is taken, use `PORT=3001 docker compose up --build`.
 
 Run the tests:
 
@@ -42,7 +42,7 @@ They send real HTTP requests to the real application, backed by real PostgreSQL 
 
 ## Try it
 
-For a guided tour, run `./demo.sh`. To send requests yourself, start here. Both need [`jq`](https://jqlang.org).
+For a guided tour, run `./demo.sh`. To see a merchant being told about payments, also after it was offline, run `./demo-webhooks.sh`. To send requests yourself, start here. All three need [`jq`](https://jqlang.org).
 
 ```bash
 API=http://localhost:3000
@@ -68,6 +68,9 @@ curl -s $API/reconciliation | jq
 | `POST /transfers` | Move money (needs `Idempotency-Key`) |
 | `GET /transfers/:id` | One transaction with its postings |
 | `POST /transfers/:id/reversal` | Undo a transfer with an opposite one (needs `Idempotency-Key`) |
+| `PUT /accounts/:id/webhook` | Set where a merchant is told about payments, and get a new signing secret |
+| `GET /accounts/:id/webhook-deliveries` | The latest 50 messages and what happened to them |
+| `POST /webhook-deliveries/:id/resend` | Send a delivered or failed message again |
 | `GET /events` | Append-only event record, oldest first |
 | `GET /reconciliation` | Rebuild every balance from the postings and compare |
 
@@ -100,6 +103,28 @@ sequenceDiagram
     A->>C: 201 + transaction
 ```
 
+## How a merchant is told
+
+The payment never waits for the merchant. The message is saved with the payment, and a separate worker sends it.
+
+```mermaid
+sequenceDiagram
+    participant A as API
+    participant D as PostgreSQL
+    participant W as Worker
+    participant M as Merchant
+    A->>D: Save the payment and the message (one transaction)
+    W->>D: Take messages that are due (FOR UPDATE SKIP LOCKED)
+    W->>M: POST, signed
+    alt answers 2xx within 5 seconds
+        W->>D: Mark as delivered
+    else error or no answer
+        W->>D: Try again later, waiting three times longer each time
+    end
+```
+
+[`examples/merchant.js`](examples/merchant.js) shows the merchant's side: check the signature, ignore repeats, answer quickly.
+
 ## Design decisions
 
 **Every movement is recorded twice.** A transfer writes one negative and one positive posting that add up to zero, so money is never created or lost, only moved. PostgreSQL checks this itself with a trigger that runs at commit.
@@ -125,6 +150,16 @@ sequenceDiagram
 
 **Events are written with the change they describe.** Same transaction, so there is never an event without a transfer or a transfer without an event.
 
+**Webhooks go through an outbox.** Calling the merchant inside the payment would make customers wait for a slow shop. Calling it after the commit would lose the message if the process died in between. So the message is a row in `webhook_deliveries`, inserted in the payment's own transaction: either both exist or neither does. This is event-driven, but not event sourcing: the postings are the source of truth, and balances are not rebuilt from events.
+
+**Webhooks arrive at least once.** If a worker dies after the merchant received a message but before that was recorded, the message is sent again. Nobody can promise exactly once over a network, so each message keeps the same `webhook-id` on every attempt and the merchant can ignore repeats.
+
+**Workers share the queue without a coordinator.** `SKIP LOCKED` lets each worker take different rows. Taking a message also moves its next attempt 30 seconds ahead, so no transaction stays open during the HTTP call, and if the worker crashes another one picks the message up. A message broker such as Kafka would add a system to run without removing the need for the outbox.
+
+**Failed webhooks back off, then stop.** The first retry comes after 30 seconds and each wait is three times longer, with some randomness so that retries do not arrive in waves. After 8 attempts, about 9 to 11 hours, the message is marked `failed` and can be resent by hand.
+
+**Webhook addresses are not trusted.** Merchants choose them, so without a check they could point our server at its own private network. Only `https` is allowed, private addresses are refused at the moment of connecting, and redirects are not followed. The Docker Compose setup turns this off so that the demo works on one machine. Messages are signed as described by [Standard Webhooks](https://www.standardwebhooks.com), and say nothing about the payer or anyone's balance.
+
 **Amounts are whole minor units.** `bigint` in PostgreSQL, `BigInt` in TypeScript and strings in JSON. No floating point anywhere, and no silent rounding above 2^53.
 
 **Migrations are plain SQL.** TypeORM handles the everyday queries. The constraints and triggers that protect the money are easier to review as plain SQL, and they still hold if the application has a bug. Migrations run as a separate step before the API starts, so several API instances never race to migrate.
@@ -139,13 +174,16 @@ sequenceDiagram
 | Transfer already reversed | `409 ALREADY_REVERSED` |
 | Account locked for over 5 seconds | `503 LEDGER_BUSY` with `Retry-After`; safe to retry with the same key |
 | Redis is down, slow or empty | Payments and repeats still work, repeats are slower |
+| Merchant is offline | Payments still work, the webhook is retried |
+| Webhook worker crashes | Another worker, or the restarted one, sends the message after 30 seconds |
 | Connection lost before the response | Retry with the same key to learn the outcome |
 
 ## What is left out
 
 - **Authentication and authorization.** Anyone who can reach the API can move money. With real users, idempotency keys should also be scoped per client.
 - **Busy accounts.** Transfers touching the same account run one at a time. An account in most transfers, such as a fee account, would become the bottleneck. The usual answer is to split it into several sub-accounts.
-- **Publishing events.** `GET /events` is a record to read, not a queue. Sequence numbers are handed out before commit, so a reader polling at full speed could see 12 before 11 appears. A real publisher must allow for that.
+- **Reading events as a stream.** `GET /events` is a record to read, not a queue. Sequence numbers are handed out before commit, so a reader polling at full speed could see 12 before 11 appears.
+- **Webhook order and secrets.** Messages can arrive out of order, for example when an older one is being retried. Signing secrets are stored as plain text; a real system would encrypt them.
 - **A restricted database user.** The API connects as the table owner, who could disable the triggers. In production it should use a role that can only `SELECT` and `INSERT` on the history tables.
 - **Key expiry.** Idempotency keys are kept forever in PostgreSQL. A scheduled job could delete old ones.
 - **Currency exchange.** Both accounts must hold the same currency.

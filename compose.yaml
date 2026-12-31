@@ -1,6 +1,9 @@
 x-app-environment: &app-environment
   DATABASE_URL: postgres://ledger:ledger@db:5432/ledger
   REDIS_URL: redis://redis:6379/0
+  # Suits a local demo: retry after 2 seconds, and allow merchants on the Docker network.
+  WEBHOOK_RETRY_BASE_MS: 2000
+  WEBHOOK_ALLOW_PRIVATE_HOSTS: 'true'
 
 services:
   db:
@@ -44,6 +47,26 @@ services:
       interval: 2s
       timeout: 3s
       retries: 15
+
+  # Sends webhooks. Run several with: docker compose up --scale worker=3
+  worker:
+    build: { context: ., target: runtime }
+    init: true
+    command: ['node', 'dist/worker.js']
+    environment: *app-environment
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+
+  # An example merchant for demo-webhooks.sh.
+  merchant:
+    profiles: [demo]
+    image: node:24-alpine
+    init: true
+    command: ['node', '/examples/merchant.js']
+    environment:
+      WEBHOOK_SECRET: ${WEBHOOK_SECRET:-}
+    volumes:
+      - ./examples:/examples:ro
 
   # docker compose run --rm test
   test:

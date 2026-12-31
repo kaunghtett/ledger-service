@@ -4,6 +4,10 @@ export interface Config {
   redisUrl: string;
   poolSize: number;
   lockTimeoutMs: number;
+  /** Wait after the first failed webhook. Each later wait is three times longer. */
+  webhookRetryBaseMs: number;
+  /** Lets webhooks use http and private addresses. For local development only. */
+  webhookAllowPrivateHosts: boolean;
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
@@ -13,6 +17,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     redisUrl: required(env, 'REDIS_URL'),
     poolSize: positiveInteger(env, 'DB_POOL_SIZE', 10),
     lockTimeoutMs: positiveInteger(env, 'LOCK_TIMEOUT_MS', 5000),
+    webhookRetryBaseMs: positiveInteger(env, 'WEBHOOK_RETRY_BASE_MS', 30_000),
+    webhookAllowPrivateHosts: env.WEBHOOK_ALLOW_PRIVATE_HOSTS === 'true',
   };
 }
 
